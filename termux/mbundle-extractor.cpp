@@ -561,10 +561,53 @@ static void repack(const fs::path& input_dir) {
     std::cout << "Repackaging completed: " << output_path.string() << '\n';
 }
 
+static bool is_within(const fs::path& candidate, const fs::path& directory) {
+    auto candidate_part = candidate.begin();
+    auto directory_part = directory.begin();
+    for (; directory_part != directory.end(); ++directory_part, ++candidate_part) {
+        if (candidate_part == candidate.end() || *candidate_part != *directory_part) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void validate_source_cleanup(const fs::path& source_dir) {
+    const auto current_dir = fs::canonical(fs::current_path());
+    if (source_dir == current_dir || source_dir == source_dir.root_path()) {
+        throw std::runtime_error(
+            "Refusing to delete the current working directory or a filesystem root.");
+    }
+    auto output_dir = current_dir / "out";
+    if (fs::exists(output_dir)) {
+        output_dir = fs::canonical(output_dir);
+    }
+    if (is_within(output_dir, source_dir)) {
+        throw std::runtime_error(
+            "Refusing to delete the source because it contains the output directory.");
+    }
+}
+
+static void delete_repacked_source(const fs::path& source_dir) {
+    const auto removed = fs::remove_all(source_dir);
+    if (removed == 0) {
+        throw std::runtime_error("Could not remove source directory: " + source_dir.string());
+    }
+    std::cout << "Deleted extracted directory: " << source_dir.string() << '\n';
+}
+
 int main(int argc, char* argv[]) {
-    if (argc == 3 && std::string(argv[1]) == "--repack") {
+    if ((argc == 3 || argc == 4) && std::string(argv[1]) == "--repack" &&
+        (argc == 3 || std::string(argv[3]) == "--delete-source")) {
         try {
-            repack(fs::u8path(argv[2]));
+            const auto source_dir = fs::canonical(fs::u8path(argv[2]));
+            if (argc == 4) {
+                validate_source_cleanup(source_dir);
+            }
+            repack(source_dir);
+            if (argc == 4) {
+                delete_repacked_source(source_dir);
+            }
         } catch (const std::exception& error) {
             std::cerr << "Error: " << error.what() << '\n';
             return 1;
@@ -573,7 +616,7 @@ int main(int argc, char* argv[]) {
     }
     if (argc != 2) {
         std::cerr << "Usage: " << argv[0]
-                  << " <file.mbundle> | --repack <extracted-directory>\n";
+                  << " <file.mbundle> | --repack <extracted-directory> [--delete-source]\n";
         return 2;
     }
     try {

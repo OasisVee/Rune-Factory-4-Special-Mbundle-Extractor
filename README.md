@@ -37,7 +37,15 @@ directory to `--repack`:
 ```
 
 The rebuilt bundle is written as `out/bundlePatch1.mbundle` under the current
-working directory.
+working directory. Add `--delete-source` to remove the extracted directory
+after the bundle has been written successfully:
+
+```sh
+./mbundle-extractor --repack "bundlePatch1" --delete-source
+```
+
+This cleanup option is explicit and refuses to remove the current working
+directory, a filesystem root, or a directory containing the output folder.
 
 The Termux version reads RF4Special's Muteki binary-plist `.mbundle` format,
 including bundles such as `bundlePatch1.mbundle`. The binary is built on-device
