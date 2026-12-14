@@ -15,7 +15,8 @@ Termux. Build the native Android command-line binary in Termux:
 pkg update
 pkg install clang libiconv
 termux-setup-storage
-clang++ -std=c++17 termux/mbundle-extractor.cpp -o mbundle-extractor -liconv
+clang++ -std=c++17 termux/mbundle-extractor.cpp -o mbundle-extractor \
+  -L"$PREFIX/lib" -liconv
 ```
 
 Run it with the path to the bundle as the argument:
@@ -27,6 +28,16 @@ Run it with the path to the bundle as the argument:
 The extracted files are written to a folder named after the bundle in the
 directory where the command is run. `termux-setup-storage` grants Termux access
 to shared storage; Android may ask you to approve that access.
+
+To rebuild a bundle after editing its extracted files, pass the extracted
+directory to `--repack`:
+
+```sh
+./mbundle-extractor --repack "bundlePatch1"
+```
+
+The rebuilt bundle is written as `out/bundlePatch1.mbundle` under the current
+working directory.
 
 The Termux version reads RF4Special's Muteki binary-plist `.mbundle` format,
 including bundles such as `bundlePatch1.mbundle`. The binary is built on-device

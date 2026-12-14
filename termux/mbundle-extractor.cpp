@@ -138,10 +138,12 @@ static std::uint64_t read_plist_length(BundleReader& reader, std::uint8_t marker
     return reader.read_be_uint(1u << width_code);
 }
 
-static std::string decode_encoding(const std::string& encoded, const char* encoding) {
-    iconv_t converter = iconv_open("UTF-8", encoding);
+static std::string convert_encoding(const std::string& encoded,
+                                    const char* from_encoding,
+                                    const char* to_encoding) {
+    iconv_t converter = iconv_open(to_encoding, from_encoding);
     if (converter == reinterpret_cast<iconv_t>(-1)) {
-        throw std::runtime_error(std::string("Could not initialize ") + encoding +
+        throw std::runtime_error(std::string("Could not initialize ") + from_encoding +
                                  " filename conversion.");
     }
 
@@ -154,10 +156,78 @@ static std::string decode_encoding(const std::string& encoded, const char* encod
     iconv_close(converter);
     if (result == static_cast<std::size_t>(-1) || input_left != 0) {
         throw std::runtime_error(std::string("Could not decode a filename from ") +
-                                 encoding + ".");
+                                 from_encoding + " to " + to_encoding + ".");
     }
     decoded.resize(decoded.size() - output_left);
     return decoded;
+}
+
+static std::string decode_encoding(const std::string& encoded, const char* encoding) {
+    return convert_encoding(encoded, encoding, "UTF-8");
+}
+
+static void write_be_uint(std::ostream& output, std::uint64_t value, unsigned int width) {
+    for (unsigned int i = 0; i < width; ++i) {
+        const auto shift = (width - i - 1) * 8;
+        output.put(static_cast<char>((value >> shift) & 0xff));
+    }
+    if (!output) {
+        throw std::runtime_error("Could not write binary plist data.");
+    }
+}
+
+static unsigned int unsigned_width(std::uint64_t value) {
+    if (value <= 0xff) return 1;
+    if (value <= 0xffff) return 2;
+    if (value <= 0xffffffff) return 4;
+    return 8;
+}
+
+static void write_plist_length(std::ostream& output,
+                               std::uint8_t type,
+                               std::uint64_t length) {
+    if (length < 15) {
+        output.put(static_cast<char>((type << 4) | length));
+    } else {
+        output.put(static_cast<char>((type << 4) | 0x0f));
+        const auto width = unsigned_width(length);
+        unsigned int width_code = 0;
+        for (auto current = width; current > 1; current >>= 1) {
+            ++width_code;
+        }
+        output.put(static_cast<char>(0x10 | width_code));
+        write_be_uint(output, length, width);
+    }
+    if (!output) {
+        throw std::runtime_error("Could not write binary plist length.");
+    }
+}
+
+static void write_file_bytes(std::ostream& output,
+                             const fs::path& path,
+                             std::uint64_t expected_size) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        throw std::runtime_error("Could not open input file: " + path.string());
+    }
+    char buffer[64 * 1024];
+    auto remaining = expected_size;
+    while (remaining > 0) {
+        const auto chunk = static_cast<std::streamsize>(std::min<std::uint64_t>(
+            remaining, static_cast<std::uint64_t>(sizeof(buffer))));
+        input.read(buffer, chunk);
+        if (!input) {
+            throw std::runtime_error("Could not read all bytes from: " + path.string());
+        }
+        output.write(buffer, chunk);
+        if (!output) {
+            throw std::runtime_error("Could not write repackaged bundle.");
+        }
+        remaining -= static_cast<std::uint64_t>(chunk);
+    }
+    if (input.peek() != std::char_traits<char>::eof()) {
+        throw std::runtime_error("Input file changed while being repackaged: " + path.string());
+    }
 }
 
 static std::string read_plist_string(BundleReader& reader,
@@ -375,9 +445,135 @@ static void extract(const fs::path& input_path) {
     }
 }
 
+struct RepackEntry {
+    fs::path path;
+    std::string name;
+    std::uint64_t size;
+};
+
+static void repack(const fs::path& input_dir) {
+    if (!fs::is_directory(input_dir)) {
+        throw std::runtime_error("Input is not a directory: " + input_dir.string());
+    }
+    const auto source_dir = fs::canonical(input_dir);
+    const auto bundle_name = source_dir.filename().string();
+    if (bundle_name.empty() || bundle_name == "." || bundle_name == "..") {
+        throw std::runtime_error("Could not determine output bundle name from directory.");
+    }
+
+    std::vector<RepackEntry> entries;
+    for (fs::recursive_directory_iterator it(source_dir), end; it != end; ++it) {
+        const auto status = it->symlink_status();
+        if (fs::is_symlink(status)) {
+            throw std::runtime_error("Refusing to repackage symbolic link: " +
+                                     it->path().string());
+        }
+        if (!fs::is_regular_file(status)) {
+            continue;
+        }
+        const auto relative = it->path().lexically_relative(source_dir);
+        const auto name = relative.generic_u8string();
+        safe_relative_path(name);
+        entries.push_back({it->path(), name, fs::file_size(it->path())});
+    }
+    std::sort(entries.begin(), entries.end(), [](const RepackEntry& left,
+                                                 const RepackEntry& right) {
+        return left.name < right.name;
+    });
+    if (entries.empty()) {
+        throw std::runtime_error("No regular files found in input directory.");
+    }
+    if (entries.size() > 1000000) {
+        throw std::runtime_error("Unreasonable file count in input directory.");
+    }
+
+    const auto output_dir = fs::current_path() / "out";
+    fs::create_directories(output_dir);
+    const auto output_path = output_dir / (bundle_name + ".mbundle");
+    std::ofstream output(output_path, std::ios::binary | std::ios::trunc);
+    if (!output) {
+        throw std::runtime_error("Could not create output bundle: " + output_path.string());
+    }
+    output.write("bplist00", 8);
+
+    std::vector<std::uint64_t> object_offsets;
+    std::vector<std::uint32_t> key_refs;
+    std::vector<std::uint32_t> value_refs;
+    object_offsets.reserve(entries.size() * 2 + 1);
+    key_refs.reserve(entries.size());
+    value_refs.reserve(entries.size());
+
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        const auto& entry = entries[i];
+        key_refs.push_back(static_cast<std::uint32_t>(object_offsets.size()));
+        object_offsets.push_back(static_cast<std::uint64_t>(output.tellp()));
+
+        const bool ascii = std::all_of(entry.name.begin(), entry.name.end(),
+                                       [](unsigned char ch) { return ch < 0x80; });
+        if (ascii) {
+            write_plist_length(output, 0x05, entry.name.size());
+            output.write(entry.name.data(), static_cast<std::streamsize>(entry.name.size()));
+        } else {
+            const auto utf16 = convert_encoding(entry.name, "UTF-8", "UTF-16BE");
+            if (utf16.size() % 2 != 0) {
+                throw std::runtime_error("Invalid UTF-16 filename: " + entry.name);
+            }
+            write_plist_length(output, 0x06, utf16.size() / 2);
+            output.write(utf16.data(), static_cast<std::streamsize>(utf16.size()));
+        }
+        if (!output) {
+            throw std::runtime_error("Could not write filename to repackaged bundle.");
+        }
+
+        value_refs.push_back(static_cast<std::uint32_t>(object_offsets.size()));
+        object_offsets.push_back(static_cast<std::uint64_t>(output.tellp()));
+        write_plist_length(output, 0x04, entry.size);
+        write_file_bytes(output, entry.path, entry.size);
+        std::cout << (i + 1) << " / " << entries.size() << " Adding File: " << entry.name
+                  << '\n';
+    }
+
+    const auto root_offset = static_cast<std::uint64_t>(output.tellp());
+    object_offsets.push_back(root_offset);
+    write_plist_length(output, 0x0d, entries.size());
+    for (const auto ref : key_refs) {
+        write_be_uint(output, ref, 4);
+    }
+    for (const auto ref : value_refs) {
+        write_be_uint(output, ref, 4);
+    }
+
+    const auto offset_table = static_cast<std::uint64_t>(output.tellp());
+    const auto offset_width = offset_table <= 0xffffffff ? 4u : 8u;
+    for (const auto offset : object_offsets) {
+        write_be_uint(output, offset, offset_width);
+    }
+
+    output.put(static_cast<char>(offset_width));
+    output.put(4);
+    write_be_uint(output, object_offsets.size(), 8);
+    write_be_uint(output, root_offset - 8, 8);
+    write_be_uint(output, offset_table, 8);
+    output.close();
+    if (!output) {
+        throw std::runtime_error("Could not finish writing bundle: " + output_path.string());
+    }
+    std::cout << "Repackaging completed: " << output_path.string() << '\n';
+}
+
 int main(int argc, char* argv[]) {
+    if (argc == 3 && std::string(argv[1]) == "--repack") {
+        try {
+            repack(fs::u8path(argv[2]));
+        } catch (const std::exception& error) {
+            std::cerr << "Error: " << error.what() << '\n';
+            return 1;
+        }
+        return 0;
+    }
     if (argc != 2) {
-        std::cerr << "Usage: " << argv[0] << " <file.mbundle>\n";
+        std::cerr << "Usage: " << argv[0]
+                  << " <file.mbundle> | --repack <extracted-directory>\n";
         return 2;
     }
     try {
