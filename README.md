@@ -28,8 +28,9 @@ The extracted files are written to a folder named after the bundle in the
 directory where the command is run. `termux-setup-storage` grants Termux access
 to shared storage; Android may ask you to approve that access.
 
-The source supports all `.mbundle` files from RF4Special. The binary is built
-on-device so it matches the Android device's architecture.
+The Termux version reads RF4Special's Muteki binary-plist `.mbundle` format,
+including bundles such as `bundlePatch1.mbundle`. The binary is built on-device
+so it matches the Android device's architecture.
 
 ## Special thanks
 The user of Reddit JPANv2 for explaining how binaries are created. https://www.reddit.com/user/JPANv2/

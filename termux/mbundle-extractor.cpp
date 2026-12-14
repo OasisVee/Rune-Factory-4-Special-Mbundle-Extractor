@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -48,23 +49,27 @@ public:
     }
 
     std::uint32_t read_be32() {
-        std::uint32_t value = 0;
-        for (int i = 0; i < 4; ++i) {
-            value = (value << 8) | read_byte();
-        }
-        return value;
+        return static_cast<std::uint32_t>(read_be_uint(4));
     }
 
     std::uint64_t read_be64() {
+        return read_be_uint(8);
+    }
+
+    std::uint64_t read_be_uint(unsigned int bytes) {
+        if (bytes == 0 || bytes > 8) {
+            throw std::runtime_error("Invalid integer width in mbundle.");
+        }
         std::uint64_t value = 0;
-        for (int i = 0; i < 8; ++i) {
+        for (unsigned int i = 0; i < bytes; ++i) {
             value = (value << 8) | read_byte();
         }
         return value;
     }
 
-    std::string read_string_bytes(std::uint32_t length) {
-        if (length > size_ || position() > size_ - length) {
+    std::string read_string_bytes(std::uint64_t length) {
+        if (length > size_ || position() > size_ - length ||
+            length > std::string().max_size()) {
             throw std::runtime_error("Invalid string length in mbundle.");
         }
         std::string value(length, '\0');
@@ -75,14 +80,14 @@ public:
         return value;
     }
 
-    void copy_bytes_to(std::ostream& output, std::uint32_t length) {
+    void copy_bytes_to(std::ostream& output, std::uint64_t length) {
         if (length > size_ || position() > size_ - length) {
             throw std::runtime_error("File data extends beyond the end of the mbundle.");
         }
         char buffer[64 * 1024];
         while (length > 0) {
-            const auto chunk = static_cast<std::streamsize>(
-                std::min<std::uint32_t>(length, static_cast<std::uint32_t>(sizeof(buffer))));
+            const auto chunk = static_cast<std::streamsize>(std::min<std::uint64_t>(
+                length, static_cast<std::uint64_t>(sizeof(buffer))));
             input_.read(buffer, chunk);
             if (!input_) {
                 throw std::runtime_error("Unexpected end of mbundle.");
@@ -91,7 +96,7 @@ public:
             if (!output) {
                 throw std::runtime_error("Could not write extracted file.");
             }
-            length -= static_cast<std::uint32_t>(chunk);
+            length -= static_cast<std::uint64_t>(chunk);
         }
     }
 
@@ -117,10 +122,27 @@ static std::uint32_t read_record_length(BundleReader& reader) {
     return code;
 }
 
-static std::string decode_cp932(const std::string& encoded) {
-    iconv_t converter = iconv_open("UTF-8", "CP932");
+static std::uint64_t read_plist_length(BundleReader& reader, std::uint8_t marker) {
+    const auto length_code = marker & 0x0f;
+    if (length_code != 0x0f) {
+        return length_code;
+    }
+    const auto integer_marker = reader.read_byte();
+    if ((integer_marker >> 4) != 0x01) {
+        throw std::runtime_error("Invalid extended length in binary plist.");
+    }
+    const auto width_code = integer_marker & 0x0f;
+    if (width_code > 3) {
+        throw std::runtime_error("Unsupported extended length width in binary plist.");
+    }
+    return reader.read_be_uint(1u << width_code);
+}
+
+static std::string decode_encoding(const std::string& encoded, const char* encoding) {
+    iconv_t converter = iconv_open("UTF-8", encoding);
     if (converter == reinterpret_cast<iconv_t>(-1)) {
-        throw std::runtime_error("Could not initialize CP932 filename conversion.");
+        throw std::runtime_error(std::string("Could not initialize ") + encoding +
+                                 " filename conversion.");
     }
 
     std::string decoded(encoded.size() * 4 + 16, '\0');
@@ -131,10 +153,32 @@ static std::string decode_cp932(const std::string& encoded) {
     const auto result = iconv(converter, &input, &input_left, &output, &output_left);
     iconv_close(converter);
     if (result == static_cast<std::size_t>(-1) || input_left != 0) {
-        throw std::runtime_error("Could not decode a filename from CP932.");
+        throw std::runtime_error(std::string("Could not decode a filename from ") +
+                                 encoding + ".");
     }
     decoded.resize(decoded.size() - output_left);
     return decoded;
+}
+
+static std::string read_plist_string(BundleReader& reader,
+                                    const std::vector<std::uint64_t>& offsets,
+                                    std::uint32_t object_ref) {
+    if (object_ref >= offsets.size()) {
+        throw std::runtime_error("Invalid string reference in binary plist.");
+    }
+    reader.seek(offsets[object_ref]);
+    const auto marker = reader.read_byte();
+    const auto type = marker >> 4;
+    if (type != 0x05 && type != 0x06) {
+        throw std::runtime_error("Expected a string key in binary plist.");
+    }
+    const auto character_count = read_plist_length(reader, marker);
+    if (type == 0x06 && character_count > std::numeric_limits<std::uint64_t>::max() / 2) {
+        throw std::runtime_error("Invalid UTF-16 string length in binary plist.");
+    }
+    const auto byte_count = type == 0x06 ? character_count * 2 : character_count;
+    const auto encoded = reader.read_string_bytes(byte_count);
+    return type == 0x06 ? decode_encoding(encoded, "UTF-16BE") : encoded;
 }
 
 static fs::path safe_relative_path(const std::string& name) {
@@ -156,8 +200,94 @@ static void copy_record(BundleReader& reader, std::uint64_t offset, std::ostream
     reader.copy_bytes_to(output, length);
 }
 
-static void extract(const fs::path& input_path) {
-    BundleReader reader(input_path);
+static void extract_plist(BundleReader& reader, const fs::path& input_path) {
+    constexpr std::uint64_t trailer_size = 26;
+    if (reader.size() < 8 + trailer_size) {
+        throw std::runtime_error("Input is too small to be an RF4Special binary plist bundle.");
+    }
+
+    reader.seek(reader.size() - trailer_size);
+    const auto offset_width = reader.read_byte();
+    const auto reference_width = reader.read_byte();
+    const auto object_count = reader.read_be64();
+    const auto top_object = reader.read_be64();
+    const auto offset_table = reader.read_be64();
+    if (offset_width == 0 || offset_width > 8 || reference_width == 0 ||
+        reference_width > 8 || object_count == 0 || object_count > 1000000 ||
+        offset_table > reader.size() - trailer_size ||
+        object_count > (reader.size() - trailer_size - offset_table) / offset_width) {
+        throw std::runtime_error("Invalid binary plist trailer in mbundle.");
+    }
+
+    std::vector<std::uint64_t> offsets;
+    offsets.reserve(static_cast<std::size_t>(object_count));
+    reader.seek(offset_table);
+    for (std::uint64_t i = 0; i < object_count; ++i) {
+        const auto offset = reader.read_be_uint(offset_width);
+        if (offset < 8 || offset >= offset_table) {
+            throw std::runtime_error("Invalid object offset in binary plist.");
+        }
+        offsets.push_back(offset);
+    }
+
+    if (top_object > reader.size() - 8 - trailer_size) {
+        throw std::runtime_error("Invalid root object offset in binary plist.");
+    }
+    reader.seek(top_object + 8);
+    const auto root_marker = reader.read_byte();
+    if ((root_marker >> 4) != 0x0d) {
+        throw std::runtime_error("Expected a dictionary at the root of the mbundle.");
+    }
+    const auto entry_count = read_plist_length(reader, root_marker);
+    if (entry_count == 0 || entry_count > 1000000) {
+        throw std::runtime_error("The mbundle dictionary contains no files or too many files.");
+    }
+
+    std::vector<std::uint32_t> key_refs;
+    std::vector<std::uint32_t> value_refs;
+    key_refs.reserve(static_cast<std::size_t>(entry_count));
+    value_refs.reserve(static_cast<std::size_t>(entry_count));
+    // Muteki dictionaries use 4-byte object references regardless of trailer ref size.
+    for (std::uint64_t i = 0; i < entry_count; ++i) {
+        key_refs.push_back(reader.read_be32());
+    }
+    for (std::uint64_t i = 0; i < entry_count; ++i) {
+        value_refs.push_back(reader.read_be32());
+    }
+
+    const auto output_dir = fs::path(input_path.stem().string());
+    fs::create_directories(output_dir);
+    for (std::uint64_t i = 0; i < entry_count; ++i) {
+        const auto name = read_plist_string(reader, offsets, key_refs[i]);
+        const auto value_ref = value_refs[i];
+        if (value_ref >= offsets.size()) {
+            throw std::runtime_error("Invalid data reference in binary plist.");
+        }
+        reader.seek(offsets[value_ref]);
+        const auto data_marker = reader.read_byte();
+        if ((data_marker >> 4) != 0x04) {
+            throw std::runtime_error("Expected a data blob in binary plist.");
+        }
+        const auto data_size = read_plist_length(reader, data_marker);
+        const auto data_offset = reader.position();
+        if (data_size > reader.size() - data_offset) {
+            throw std::runtime_error("Data blob extends beyond the end of the mbundle.");
+        }
+
+        const auto relative = safe_relative_path(name);
+        const auto output_path = output_dir / relative;
+        fs::create_directories(output_path.parent_path());
+        std::ofstream output(output_path, std::ios::binary);
+        if (!output) {
+            throw std::runtime_error("Could not create output file: " + output_path.string());
+        }
+        reader.copy_bytes_to(output, data_size);
+        std::cout << (i + 1) << " / " << entry_count << " Extracting File: " << name << '\n';
+    }
+    std::cout << "Extraction completed: " << output_dir.string() << '\n';
+}
+
+static void extract_legacy(BundleReader& reader, const fs::path& input_path) {
     if (reader.size() < 26) {
         throw std::runtime_error("Input is too small to be a valid mbundle.");
     }
@@ -188,7 +318,7 @@ static void extract(const fs::path& input_path) {
     reader.seek(8);
     for (std::uint32_t i = 0; i < file_count; ++i) {
         const auto length = read_record_length(reader);
-        names.push_back(decode_cp932(reader.read_string_bytes(length)));
+        names.push_back(decode_encoding(reader.read_string_bytes(length), "CP932"));
     }
 
     reader.seek(second_table_offset);
@@ -233,6 +363,16 @@ static void extract(const fs::path& input_path) {
         std::cout << (i + 1) << " / " << file_count << " Extracting File: " << names[i] << '\n';
     }
     std::cout << "Extraction completed: " << output_dir.string() << '\n';
+}
+
+static void extract(const fs::path& input_path) {
+    BundleReader reader(input_path);
+    reader.seek(0);
+    if (reader.size() >= 8 && reader.read_string_bytes(8) == "bplist00") {
+        extract_plist(reader, input_path);
+    } else {
+        extract_legacy(reader, input_path);
+    }
 }
 
 int main(int argc, char* argv[]) {
