@@ -171,6 +171,12 @@ static void extract(const fs::path& input_path) {
 
     reader.seek(first_table_offset + 10);
     const auto file_count = reader.read_be32();
+    if (file_count == 0) {
+        throw std::runtime_error(
+            "The bundle index reports zero files at offset " +
+            std::to_string(first_table_offset + 10) +
+            "; no files were extracted. The input may use an unsupported bundle layout.");
+    }
     if (file_count > 1000000) {
         throw std::runtime_error("Unreasonable file count in mbundle.");
     }
