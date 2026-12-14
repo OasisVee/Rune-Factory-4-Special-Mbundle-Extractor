@@ -1,9 +1,35 @@
 # Rune Factory 4 Special Mbundle Extractor
 A simple Extractor for Files with extension .mbundle
 
-## How Use it?
-you just have to drag your .mbundle file over the executable.
-This app, work with all .mbundle files of the game RF4Special.
+## How to use it on Windows
+
+Drag your `.mbundle` file onto the Windows executable. It extracts the files
+into a folder named after the bundle in the current working directory.
+
+## How to use it in Termux on Android
+
+The original Windows executable targets .NET Framework and does not run in
+Termux. Build the native Android command-line binary in Termux:
+
+```sh
+pkg update
+pkg install clang libiconv
+termux-setup-storage
+clang++ -std=c++17 termux/mbundle-extractor.cpp -o mbundle-extractor -liconv
+```
+
+Run it with the path to the bundle as the argument:
+
+```sh
+./mbundle-extractor "/sdcard/Download/example.mbundle"
+```
+
+The extracted files are written to a folder named after the bundle in the
+directory where the command is run. `termux-setup-storage` grants Termux access
+to shared storage; Android may ask you to approve that access.
+
+The source supports all `.mbundle` files from RF4Special. The binary is built
+on-device so it matches the Android device's architecture.
 
 ## Special thanks
 The user of Reddit JPANv2 for explaining how binaries are created. https://www.reddit.com/user/JPANv2/
